@@ -1857,6 +1857,14 @@ kernel void k_mcts_prep_batch_mtl(device MctsCtrl* ctrl [[buffer(0)]], uint tid 
     }
 }
 
+// 3 x MTLDispatchThreadgroupsIndirectArguments (16-byte aligned slots: 0=B, 1=B*kH, 2=((B+3)/4)*kH)
+inline void d_write_indirect(device uint* ind, int bn) {
+    const uint ub = (bn > 0) ? uint(bn) : 0u;
+    ind[0] = ub;                          ind[1] = 1u; ind[2]  = 1u; ind[3]  = 0u;
+    ind[4] = ub * uint(kH);               ind[5] = 1u; ind[6]  = 1u; ind[7]  = 0u;
+    ind[8] = ((ub + 3u) >> 2) * uint(kH); ind[9] = 1u; ind[10] = 1u; ind[11] = 0u;
+}
+
 // Single-Threadgroup Multi-SIMDgroup Coherent PUCT Selection (1 TG x 32 simdgroups = 1024 threads!)
 // All 32 simdgroups share device-coherent memory inside one threadgroup!
 kernel void k_mcts_select_mtl(
@@ -1882,21 +1890,39 @@ kernel void k_mcts_select_mtl(
     device ulong*              batch_my    [[buffer(19)]],
     device ulong*              batch_opp   [[buffer(20)]],
     device const MctsEvalCacheEntry* cache [[buffer(21)]],
+    device uint*               ind_args    [[buffer(22)]],
     uint tid  [[thread_index_in_threadgroup]],
     uint wid  [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (atomic_load_explicit(&ctrl->done_flag, memory_order_relaxed)) return;
     const int root = ctrl->root_id;
     const int max_sims = ctrl->max_sims;
 
+    threadgroup int   s_done;
     threadgroup int   s_root_unexp;
     threadgroup int   s_pn[16][kMaxDepth];   // 5.12 KB (supports up to 16 simdgroups = 512 threads)
     threadgroup uchar s_pe[16][kMaxDepth];   // 1.28 KB
     if (tid == 0) {
-        s_root_unexp = (atomic_load_explicit(&t_node_state[root], memory_order_relaxed) == 0 && t_is_term[root] == 0) ? 1 : 0;
+        // Fused batch-prep (eliminates a separate k_mcts_prep_batch_mtl launch + barrier per MCTS step!)
+        atomic_store_explicit(&ctrl->batch_n, 0, memory_order_relaxed);
+        atomic_store_explicit(&ctrl->sel_tries, 0, memory_order_relaxed);
+        int done = atomic_load_explicit(&ctrl->done_flag, memory_order_relaxed);
+        if (!done) {
+            if ((max_sims > 0 && atomic_load_explicit(&ctrl->total_sims, memory_order_relaxed) >= max_sims) ||
+                atomic_load_explicit(&ctrl->node_cnt, memory_order_relaxed) >= kMaxNodes - kMaxBatch - 16) {
+                atomic_store_explicit(&ctrl->done_flag, 1, memory_order_relaxed);
+                done = 1;
+            }
+        }
+        s_done = done;
+        if (done) {
+            d_write_indirect(ind_args, 0);
+        } else {
+            s_root_unexp = (atomic_load_explicit(&t_node_state[root], memory_order_relaxed) == 0 && t_is_term[root] == 0) ? 1 : 0;
+        }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (s_done) return;
     if (s_root_unexp) {
         if (tid == 0) {
             if (mtl_cas_int(&t_node_state[root], 0, 1) == 0) {
@@ -1904,6 +1930,7 @@ kernel void k_mcts_select_mtl(
                 leaf_node[slot] = root; path_len[slot] = 0;
                 batch_my[slot] = t_my[root]; batch_opp[slot] = t_opp[root];
             }
+            d_write_indirect(ind_args, atomic_load_explicit(&ctrl->batch_n, memory_order_relaxed));
         }
         return;
     }
@@ -2115,6 +2142,10 @@ kernel void k_mcts_select_mtl(
                 atomic_fetch_add_explicit(&ctrl->cache_hits, 1, memory_order_relaxed);
             }
         }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {
+        d_write_indirect(ind_args, atomic_load_explicit(&ctrl->batch_n, memory_order_relaxed));
     }
 }
 

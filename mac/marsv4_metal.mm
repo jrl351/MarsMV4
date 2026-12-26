@@ -560,6 +560,7 @@ public:
     id<MTLBuffer> b_leaf_node = nil, b_path_len = nil, b_path_node = nil, b_path_edge = nil;
     id<MTLBuffer> b_batch_my = nil, b_batch_opp = nil;
     id<MTLBuffer> b_cache = nil, b_cache_lock = nil;
+    id<MTLBuffer> b_ind = nil;
 
     int   max_B        = 256;
     int   graph_steps  = 6;
@@ -701,6 +702,7 @@ public:
             b_batch_opp    = AllocBuf(size_t(kMaxBatch) * sizeof(uint64_t));
             b_cache        = AllocBuf(size_t(kCacheSize) * sizeof(MctsEvalCacheEntry));
             b_cache_lock   = AllocBuf(size_t(kCacheSize) * sizeof(uint32_t));
+            b_ind          = AllocBuf(12 * sizeof(uint32_t));
         }
     }
 
@@ -1019,7 +1021,11 @@ public:
     }
 
     // Encode all 6 fused Metal forward kernels onto an open compute encoder
-    void EncodeForward(id<MTLComputeCommandEncoder> enc, int B_grid) {
+    void EncodeForward(id<MTLComputeCommandEncoder> enc, int B_grid, bool use_indirect = false) {
+        auto dispatch_b = [&](NSUInteger tg_x) {
+            if (use_indirect) [enc dispatchThreadgroupsWithIndirectBuffer:b_ind indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
+            else              [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
+        };
         // 1. Layer-0 SWAR + Embedding
         [enc setComputePipelineState:pso_l0];
         [enc setBuffer:b_batch_my  offset:0 atIndex:0];
@@ -1035,7 +1041,7 @@ public:
         [enc setBuffer:b_leg_opp   offset:0 atIndex:10];
         [enc setBuffer:b_S0        offset:0 atIndex:11];
         [enc setBuffer:b_Scur      offset:0 atIndex:12];
-        [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        dispatch_b(128);
 
         // 2. Dual-Stage AxS0
         [enc setComputePipelineState:pso_axs0];
@@ -1045,7 +1051,7 @@ public:
         [enc setBuffer:b_wh       offset:0 atIndex:3];
         [enc setBuffer:b_ax_s0[0] offset:0 atIndex:4];
         [enc setBuffer:b_ax_s0[1] offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        dispatch_b(128);
 
         // 3 & 4 & 5. Stage 0 (K1 ticks) -> V-Cycle -> Stage 1 (K2 ticks)
         id<MTLBuffer> cur = b_Scur;
@@ -1064,7 +1070,8 @@ public:
             [enc setBuffer:b_wh    offset:0 atIndex:5];
             [enc setBuffer:b_gcode offset:0 atIndex:6];
             [enc setBuffer:b_Smid  offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(B_grid * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (use_indirect) [enc dispatchThreadgroupsWithIndirectBuffer:b_ind indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            else              [enc dispatchThreadgroups:MTLSizeMake(B_grid * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
             [enc setComputePipelineState:pso_react];
             [enc setBuffer:b_Smid      offset:0 atIndex:0];
@@ -1075,7 +1082,7 @@ public:
             [enc setBuffer:b_wf        offset:0 atIndex:5];
             [enc setBuffer:b_wh        offset:0 atIndex:6];
             [enc setBuffer:nxt         offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            dispatch_b(128);
 
             std::swap(cur, nxt);
             if (k == wo.K1 - 1 && wo.K1 > 0 && wo.K2 > 0) {
@@ -1087,7 +1094,8 @@ public:
                 [enc setBuffer:b_wo     offset:0 atIndex:4];
                 [enc setBuffer:b_wf     offset:0 atIndex:5];
                 [enc setBuffer:nxt      offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(((B_grid + 3) / 4) * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (use_indirect) [enc dispatchThreadgroupsWithIndirectBuffer:b_ind indirectBufferOffset:32 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                else              [enc dispatchThreadgroups:MTLSizeMake(((B_grid + 3) / 4) * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 std::swap(cur, nxt);
             }
         }
@@ -1104,7 +1112,7 @@ public:
         [enc setBuffer:b_wh       offset:0 atIndex:7];
         [enc setBuffer:b_logits   offset:0 atIndex:8];
         [enc setBuffer:b_val      offset:0 atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        dispatch_b(128);
     }
 
     uint64_t* BatchMyPtr()  const { return static_cast<uint64_t*>(b_batch_my.contents); }
@@ -1149,10 +1157,6 @@ public:
     }
 
     void EncodeMctsStep(id<MTLComputeCommandEncoder> enc, const MctsSelectParams& sp, int B_grid) {
-        [enc setComputePipelineState:pso_prep];
-        [enc setBuffer:b_ctrl offset:0 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-
         [enc setComputePipelineState:pso_select];
         [enc setBuffer:b_ctrl         offset:0 atIndex:0];
         [enc setBytes:&sp length:sizeof(sp)    atIndex:1];
@@ -1176,10 +1180,11 @@ public:
         [enc setBuffer:b_batch_my     offset:0 atIndex:19];
         [enc setBuffer:b_batch_opp    offset:0 atIndex:20];
         [enc setBuffer:b_cache        offset:0 atIndex:21];
+        [enc setBuffer:b_ind          offset:0 atIndex:22];
         const int sel_threads = (B_grid <= 1) ? 32 : 512;
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(sel_threads, 1, 1)];
 
-        EncodeForward(enc, B_grid);
+        EncodeForward(enc, B_grid, true);
 
         [enc setComputePipelineState:pso_expand];
         [enc setBuffer:b_ctrl         offset:0 atIndex:0];
@@ -1202,7 +1207,7 @@ public:
         [enc setBuffer:b_val          offset:0 atIndex:17];
         [enc setBuffer:b_cache        offset:0 atIndex:18];
         [enc setBuffer:b_cache_lock   offset:0 atIndex:19];
-        [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_ind indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
 
     struct SearchStats {
